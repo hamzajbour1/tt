@@ -1,0 +1,1250 @@
+--[[
+    HAMZA HACK - Complete System V2
+    WallHack + Aimbot + FOV Hook + Commands + Enemy Glow + ESP + Crosshair Shrink
+    Commands execute ONCE per match
+    Enemy Glow: YELLOW invincible(150,150,10) + CustomDepth + DrawOutline
+    ESP: Native Engine Marks
+    Crosshair: GameDeviationFactor for smaller crosshair
+]]
+
+
+local CONFIG = {
+    -- Feature Toggles
+    AIMBOT_ENABLED = true,           -- true = ON, false = OFF
+    CROSSHAIR_SHRINK_ENABLED = true, -- true = ON, false = OFF
+    
+    -- Aimbot Config
+    MAX_DISTANCE = 40000,
+    MIN_DISTANCE = 0,
+    TARGET_BONE = "neck_01",
+    FALLBACK_BONE = "Head",
+    CROSSHAIR_FOV = 15,
+    TICK_INTERVAL = 1,
+    WH_UPDATE = 0.5,
+    FOV_MAX = 150,
+    FOV_MIN = 0,
+    -- Enemy Glow Config
+    GLOW_TICK_INTERVAL = 3,
+    GLOW_LOG_INTERVAL = 30,
+    -- ESP Config
+    ESP_RANGE = 450,
+    ESP_MAIN_ID = 1006,
+    ESP_SCAN_INTERVAL = 1.0,
+    ESP_BATCH_SIZE = 12,
+    ESP_FONT_SCALE = 1.4,
+    -- Crosshair Shrink Config
+    DEVIATION_FACTOR = 0.9,  -- 90%
+}
+
+-- Match Commands (Execute ONCE)
+local COMMANDS_MATCH = {
+    {"r.VSync", 0},
+    {"r.Fog", 0},
+    {"grass.Enable", 0},
+}
+
+local State = {
+    cachedPC = nil,
+    tickCount = 0,
+    inMatch = false,
+    WallHack = true,
+    dyeColor = FLinearColor(0, 10, 0, 1),  -- أخضر نيون ساطع (HDR Bloom)
+    lastWH = 0,
+    lastForceWH = 0,
+    espPool = nil,
+    lastFOVCheck = 0,
+    fovConfigPatched = false,
+    fovFixHooked = false,
+    settingBasicHooked = false,
+    hackFovValue = nil,
+    fovHookId = 0,
+    commandsExecuted = false,
+    -- Enemy Glow State
+    glowEnabled = true,
+    glowApplyCount = {},
+    -- ESP State
+    espEnabled = true,
+    espActiveMarks = {},
+    espActorPool = {},
+    espPoolIndex = 1,
+    espLastScan = 0,
+    espPatched = false,
+    espFontHooked = false,
+    -- Crosshair Shrink State
+    lastWeaponId = nil,
+}
+
+local whHooked = false
+
+-- ESP InGameMarkTools
+local InGameMarkTools = nil
+pcall(function()
+    InGameMarkTools = require("GameLua.Mod.BaseMod.Common.InGameMarkTools")
+end)
+
+local STExtraCharacter = nil
+local EPawnState = nil
+local KismetSystemLibrary = nil
+local KismetMathLibrary = nil
+
+pcall(function()
+    STExtraCharacter = import("STExtraCharacter")
+    EPawnState = import("EPawnState")
+    KismetSystemLibrary = import("KismetSystemLibrary")
+    KismetMathLibrary = import("KismetMathLibrary")
+end)
+
+local function log(msg)
+    if slua and slua.HamzaCallback then
+        slua.HamzaCallback("[HACK] " .. tostring(msg))
+    end
+end
+
+local function getPC()
+    if not slua.isValid(State.cachedPC) then
+        pcall(function()
+            State.cachedPC = slua_GameFrontendHUD:GetPlayerController()
+        end)
+    end
+    return State.cachedPC
+end
+
+local function getMyChar()
+    local pc = getPC()
+    if slua.isValid(pc) then
+        local char = nil
+        pcall(function()
+            char = pc:K2_GetPawn()
+        end)
+        return char
+    end
+    return nil
+end
+
+-- Get Game Instance for CMD execution
+local function getGameInstance()
+    local gi = nil
+    pcall(function()
+        if STExtraGameInstance and STExtraGameInstance.GetInstance then
+            gi = STExtraGameInstance.GetInstance()
+        end
+    end)
+    if slua.isValid(gi) then return gi end
+    
+    pcall(function()
+        gi = import("STExtraGameInstance").GetInstance()
+    end)
+    if slua.isValid(gi) then return gi end
+    
+    pcall(function()
+        if slua_GameFrontendHUD then
+            gi = slua_GameFrontendHUD:GetGameInstance()
+        end
+    end)
+    return gi
+end
+
+-- Execute single CMD
+local function executeCMD(gi, name, value)
+    pcall(function()
+        gi:ExecuteCMD(name, value)
+    end)
+end
+
+-- Execute Match Commands (ONCE only)
+local function executeMatchCommands()
+    if State.commandsExecuted then return end
+    
+    local gi = getGameInstance()
+    if not slua.isValid(gi) then 
+        return 
+    end
+    
+    for _, cmd in ipairs(COMMANDS_MATCH) do
+        executeCMD(gi, cmd[1], cmd[2])
+    end
+    
+    State.commandsExecuted = true
+    log("Commands Executed (ONCE)")
+end
+
+local function isADS()
+    local myChar = getMyChar()
+    if not slua.isValid(myChar) then return false end
+    
+    local ads = false
+    
+    pcall(function()
+        if myChar.bIsGunADS then
+            ads = myChar.bIsGunADS
+        end
+    end)
+    
+    if not ads then
+        pcall(function()
+            if EPawnState and myChar.HasState then
+                ads = myChar:HasState(EPawnState.GunADS)
+            end
+        end)
+    end
+    
+    return ads
+end
+
+local function getCameraInfo()
+    local pc = getPC()
+    if not slua.isValid(pc) then return nil, nil end
+    
+    local camLoc, camRot = nil, nil
+    
+    pcall(function()
+        local pcm = pc.PlayerCameraManager
+        if slua.isValid(pcm) then
+            camLoc = pcm:GetCameraLocation()
+            camRot = pcm:GetCameraRotation()
+        end
+    end)
+    
+    return camLoc, camRot
+end
+
+local function getControlRotation()
+    local pc = getPC()
+    if not slua.isValid(pc) then return nil end
+    
+    local rot = nil
+    pcall(function()
+        rot = pc:GetControlRotation()
+    end)
+    return rot
+end
+
+local function setControlRotation(rot)
+    local pc = getPC()
+    if not slua.isValid(pc) or not rot then return false end
+    
+    local success = false
+    pcall(function()
+        pc:SetControlRotation(rot, "")
+        success = true
+    end)
+    return success
+end
+
+local function isFiring()
+    local myChar = getMyChar()
+    if not slua.isValid(myChar) then return false end
+    
+    local firing = false
+    
+    pcall(function()
+        if myChar.IsFiring then firing = myChar.IsFiring end
+    end)
+    if not firing then
+        pcall(function()
+            if myChar.bIsFiring then firing = myChar.bIsFiring end
+        end)
+    end
+    if not firing then
+        pcall(function()
+            if EPawnState and myChar.HasState then
+                firing = myChar:HasState(EPawnState.GunFire)
+            end
+        end)
+    end
+    
+    return firing
+end
+
+local function getBoneLocation(char, boneName)
+    local loc = nil
+    pcall(function()
+        if slua.isValid(char) and char.Mesh then
+            loc = char.Mesh:GetSocketLocation(boneName)
+        end
+    end)
+    return loc
+end
+
+local function getTargetLocation(char)
+    local loc = getBoneLocation(char, CONFIG.TARGET_BONE)
+    if not loc then
+        loc = getBoneLocation(char, CONFIG.FALLBACK_BONE)
+    end
+    if not loc then
+        loc = getBoneLocation(char, "spine_02")
+    end
+    if not loc then
+        pcall(function()
+            local base = char:K2_GetActorLocation()
+            loc = FVector(base.X, base.Y, base.Z + 160)
+        end)
+    end
+    return loc
+end
+
+local function isTargetVisible(myChar, targetChar, startLoc, endLoc)
+    local visible = true
+    
+    if not KismetSystemLibrary or not KismetSystemLibrary.LineTraceSingle then
+        return visible
+    end
+    
+    pcall(function()
+        local ActorsToIgnore = nil
+        pcall(function()
+            local Actor_C = import("/Script/Engine.Actor")
+            if Actor_C and slua and slua.Array then
+                ActorsToIgnore = slua.Array(UEnums.EPropertyClass.Object, Actor_C)
+                if slua.isValid(myChar) then ActorsToIgnore:Add(myChar) end
+                if slua.isValid(targetChar) then ActorsToIgnore:Add(targetChar) end
+            end
+        end)
+        
+        local uHitResult = nil
+        pcall(function()
+            local HitResultClass = import("/Script/Engine.HitResult")
+            if HitResultClass then
+                uHitResult = HitResultClass()
+            end
+        end)
+        
+        if not uHitResult then return end
+        
+        local worldContext = CGameWorld or myChar
+        local bHit = false
+        
+        bHit, uHitResult = KismetSystemLibrary.LineTraceSingle(
+            worldContext,
+            startLoc,
+            endLoc,
+            0,
+            true,
+            ActorsToIgnore,
+            0,
+            uHitResult,
+            true,
+            FLinearColor(1,0,0,1),
+            FLinearColor(0,1,0,1),
+            0
+        )
+        
+        if bHit then
+            visible = false
+        end
+    end)
+    
+    return visible
+end
+
+local function findBestTarget(aimLoc, camRot)
+    local myChar = getMyChar()
+    if not slua.isValid(myChar) then return nil, nil end
+    
+    local camForward = nil
+    pcall(function()
+        if KismetMathLibrary then
+            camForward = KismetMathLibrary.GetForwardVector(camRot)
+        end
+    end)
+    if not camForward then return nil, nil end
+    
+    local myTeamID = myChar.TeamID or -1
+    
+    local bestTarget = nil
+    local bestAngle = CONFIG.CROSSHAIR_FOV
+    local bestTargetLoc = nil
+    
+    pcall(function()
+        if not STExtraCharacter or not Game then return end
+        
+        local allChars = Game:GetActorsByClass(STExtraCharacter)
+        if not allChars then return end
+        
+        for i = 0, allChars:Num() - 1 do
+            local char = allChars:Get(i)
+            
+            if slua.isValid(char) and char ~= myChar.Object then
+                local charTeamID = char.TeamID or -1
+                
+                if charTeamID ~= myTeamID then
+                    local health = char.Health or 0
+                    
+                    if health > 0 then
+                        local targetLoc = getTargetLocation(char)
+                        
+                        if targetLoc then
+                            if isTargetVisible(myChar, char, aimLoc, targetLoc) then
+                                local toEnemy = FVector(
+                                    targetLoc.X - aimLoc.X,
+                                    targetLoc.Y - aimLoc.Y,
+                                    targetLoc.Z - aimLoc.Z
+                                )
+                                local distance = math.sqrt(toEnemy.X^2 + toEnemy.Y^2 + toEnemy.Z^2)
+                                
+                                if distance > CONFIG.MIN_DISTANCE and distance < CONFIG.MAX_DISTANCE then
+                                    local toEnemyNorm = FVector(
+                                        toEnemy.X / distance,
+                                        toEnemy.Y / distance,
+                                        toEnemy.Z / distance
+                                    )
+                                    
+                                    local dot = camForward.X * toEnemyNorm.X + 
+                                                camForward.Y * toEnemyNorm.Y + 
+                                                camForward.Z * toEnemyNorm.Z
+                                    
+                                    dot = math.max(-1, math.min(1, dot))
+                                    local angle = math.deg(math.acos(dot))
+                                    
+                                    if angle < bestAngle then
+                                        bestAngle = angle
+                                        bestTarget = char
+                                        bestTargetLoc = targetLoc
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end)
+    
+    return bestTarget, bestTargetLoc
+end
+
+local function applyAim(aimLoc, currentRot, targetLoc)
+    if not KismetMathLibrary then return false end
+    
+    local success = false
+    pcall(function()
+        local targetRot = KismetMathLibrary.FindLookAtRotation(aimLoc, targetLoc)
+        local deltaRot = KismetMathLibrary.NormalizedDeltaRotator(targetRot, currentRot)
+        
+        local newPitch = currentRot.Pitch + deltaRot.Pitch
+        local newYaw = currentRot.Yaw + deltaRot.Yaw
+        local newRoll = currentRot.Roll
+        
+        local newRot = FRotator(newPitch, newYaw, newRoll)
+        success = setControlRotation(newRot)
+    end)
+    
+    return success
+end
+
+local function isInMatch()
+    local camLoc, _ = getCameraInfo()
+    if camLoc then
+        return (math.abs(camLoc.X) > 100 or math.abs(camLoc.Y) > 100)
+    end
+    return false
+end
+
+local function hookWallHack()
+    if whHooked then return end
+    pcall(function()
+        local CGS = require("GameLua.Mod.CreativeBase.Gameplay.Core.CreativeModeGameState")
+        if CGS and CGS._SetDrawDyeingCommand then
+             local orig = CGS._SetDrawDyeingCommand
+             CGS._SetDrawDyeingCommand = function(self, bEnable) orig(self, true) end
+        end
+        if CGS and CGS.RemoveDrawDyeingCommand then
+            CGS.RemoveDrawDyeingCommand = function(self) end 
+        end
+        local GS = slua_GameFrontendHUD:GetGameState()
+        if slua.isValid(GS) then
+             if GS._SetDrawDyeingCommand then
+                  local orig = GS._SetDrawDyeingCommand
+                  GS._SetDrawDyeingCommand = function(self, b) orig(self, true) end
+             end
+             if GS.RemoveDrawDyeingCommand then
+                  GS.RemoveDrawDyeingCommand = function(self) end
+             end
+             if GS.DrawDyeingCount then GS.DrawDyeingCount = 999 end
+        end
+    end)
+    whHooked = true
+end
+
+local function enableWallHack()
+    pcall(function()
+        local GI = import("STExtraGameInstance").GetInstance()
+        if slua.isValid(GI) then GI:ExecuteCMD("r.EnableDrawDyeingColor", 1) end
+    end)
+end
+
+local function processActor(char, enable)
+    if not slua.isValid(char) then return end
+    pcall(function()
+        local function apply(m)
+            if slua.isValid(m) then
+                if m.SetDrawDyeing then m:SetDrawDyeing(enable) end
+                if enable then
+                    local EDrawDyeingMode = import("EDrawDyeingMode")
+                    if m.SetDrawDyeingMode and EDrawDyeingMode then 
+                        m:SetDrawDyeingMode(EDrawDyeingMode.EDDM_OCCLUDED) 
+                    end
+                    if m.SetOccludedDyeingColor then 
+                        m:SetOccludedDyeingColor(State.dyeColor) 
+                    end
+                end
+            end
+        end
+        if char.Mesh then apply(char.Mesh) end
+        if char.GetComponentsByClass then
+            local SkeletalMeshComponent = import("SkeletalMeshComponent")
+            if SkeletalMeshComponent then
+                local ms = char:GetComponentsByClass(SkeletalMeshComponent)
+                if ms then for i=0, ms:Num()-1 do apply(ms:Get(i)) end end
+            end
+        end
+    end)
+end
+
+local function updateWallHack()
+    local now = os.clock()
+    
+    if not State.WallHack then return end
+    
+    if now - State.lastForceWH > 3 then
+         hookWallHack()
+         enableWallHack()
+         State.lastForceWH = now
+    end
+    
+    if now - State.lastWH < CONFIG.WH_UPDATE then return end
+    State.lastWH = now
+    
+    if State.espPool then
+        for _, c in ipairs(State.espPool) do 
+            processActor(c, true) 
+        end
+    end
+end
+
+local function updateESPPool()
+    State.espPool = {}
+    
+    pcall(function()
+        if not STExtraCharacter or not Game then return end
+        
+        local myChar = getMyChar()
+        if not slua.isValid(myChar) then return end
+        
+        local myTeamID = myChar.TeamID or -1
+        local allChars = Game:GetActorsByClass(STExtraCharacter)
+        if not allChars then return end
+        
+        for i = 0, allChars:Num() - 1 do
+            local char = allChars:Get(i)
+            if slua.isValid(char) and char ~= myChar.Object then
+                local charTeamID = char.TeamID or -1
+                if charTeamID ~= myTeamID then
+                    local health = char.Health or 0
+                    if health > 0 then
+                        table.insert(State.espPool, char)
+                    end
+                end
+            end
+        end
+    end)
+end
+
+local function createUnlockedTPPFOV()
+    return function(self, TpViewValue)
+        local GameplayData = require("GameLua.GameCore.Data.GameplayData")
+        local PlayerCharacter = GameplayData.GetPlayerCharacter()
+        local PlayerController = GameplayData.GetPlayerController()
+        
+        if slua.isValid(PlayerCharacter) and slua.isValid(PlayerController) then
+            pcall(function() PlayerCharacter:SetTpCameraFov(TpViewValue) end)
+            pcall(function() PlayerCharacter:SetFovInTPPSpringArm(TpViewValue) end)
+            
+            if PlayerController.NormalCameraModeData then
+                pcall(function()
+                    PlayerController.NormalCameraModeData.SwitchCameraData.CameraFOV = TpViewValue
+                end)
+            end
+            
+            pcall(function()
+                if PlayerCharacter.ThirdPersonCameraComponent then
+                    PlayerCharacter.ThirdPersonCameraComponent.FieldOfView = TpViewValue
+                end
+            end)
+        end
+    end
+end
+
+local function patchFOVConfig()
+    if State.fovConfigPatched then return true end
+    
+    local ok = pcall(function()
+        local SettingCfg = require("client.logic.setting.setting_config")
+        if SettingCfg and SettingCfg.TpViewValue then
+            SettingCfg.TpViewValue.max = CONFIG.FOV_MAX
+            SettingCfg.TpViewValue.min = CONFIG.FOV_MIN
+            State.fovConfigPatched = true
+        end
+    end)
+    
+    return State.fovConfigPatched
+end
+
+local function hookFOVOperateSubsystem()
+    if not SubsystemMgr then return false end
+    
+    local OperateSubsystem = SubsystemMgr:Get("OperateSubsystem")
+    if not OperateSubsystem then return false end
+    
+    if OperateSubsystem._fovHookInstalled then
+        return true
+    end
+    
+    local originalOnInit = OperateSubsystem.OnInit
+    local originalInitFovValue = OperateSubsystem.InitFovValue
+    
+    OperateSubsystem.OnInit = function(self)
+        if originalOnInit then
+            originalOnInit(self)
+        end
+        
+        self.CustomEventChangeTPPFOV = createUnlockedTPPFOV()
+        
+        State.fovHookId = State.fovHookId + 1
+    end
+    
+    OperateSubsystem.InitFovValue = function(self)
+        if originalInitFovValue then
+            originalInitFovValue(self)
+        end
+        
+        self.CustomEventChangeTPPFOV = createUnlockedTPPFOV()
+    end
+    
+    OperateSubsystem.CustomEventChangeTPPFOV = createUnlockedTPPFOV()
+    OperateSubsystem._fovHookInstalled = true
+    
+    return true
+end
+
+local function hookFOVFixSettingData()
+    if State.fovFixHooked then return end
+    
+    pcall(function()
+        local SettingSystem = require("client.logic.setting.logic_setting")
+        if SettingSystem then
+            SettingSystem.FixSettingData = function() end
+            State.fovFixHooked = true
+        end
+    end)
+end
+
+local function hookFOVSettingBasic()
+    if State.settingBasicHooked then return end
+    
+    pcall(function()
+        local SettingBasic = require("client.slua.logic.setting.logic_setting_basic")
+        if SettingBasic then
+            local origGet = SettingBasic.GetOneSettingValue
+            local origSet = SettingBasic.SetOneSettingValue
+            
+            if origGet and origSet then
+                SettingBasic.GetOneSettingValue = function(key)
+                    if key == "TpViewValue" and State.hackFovValue then
+                        return State.hackFovValue
+                    end
+                    return origGet(key)
+                end
+                
+                SettingBasic.SetOneSettingValue = function(key, value)
+                    if key == "TpViewValue" then
+                        State.hackFovValue = value
+                        origSet(key, value)
+                        
+                        -- Apply directly to subsystem
+                        pcall(function()
+                            if SubsystemMgr then
+                                local OperateSubsystem = SubsystemMgr:Get("OperateSubsystem")
+                                if OperateSubsystem and OperateSubsystem.CustomEventChangeTPPFOV then
+                                    OperateSubsystem:CustomEventChangeTPPFOV(value)
+                                end
+                            end
+                        end)
+                        return
+                    end
+                    origSet(key, value)
+                end
+                State.settingBasicHooked = true
+            end
+        end
+    end)
+end
+
+local function updateFOV()
+    local now = os.clock()
+    
+    if now - State.lastFOVCheck < 0.5 then return end
+    State.lastFOVCheck = now
+    
+    patchFOVConfig()
+    hookFOVFixSettingData()
+    hookFOVSettingBasic()
+    hookFOVOperateSubsystem()
+    
+    if SubsystemMgr then
+        local OperateSubsystem = SubsystemMgr:Get("OperateSubsystem")
+        if OperateSubsystem and not OperateSubsystem._fovHookInstalled then
+            OperateSubsystem.CustomEventChangeTPPFOV = createUnlockedTPPFOV()
+            OperateSubsystem._fovHookInstalled = true
+            State.fovHookId = State.fovHookId + 1
+        end
+    end
+end
+
+-- ========== ENEMY GLOW SYSTEM ==========
+
+-- Get all enemy characters for glow
+local function getEnemyCharacters()
+    local enemies = {}
+    
+    pcall(function()
+        local GameplayData = require("GameLua.GameCore.Data.GameplayData")
+        local myCharacter = GameplayData.GetPlayerCharacter()
+        if not slua.isValid(myCharacter) then return end
+        
+        local myPlayerKey = myCharacter.PlayerKey or 0
+        local myTeamID = myCharacter.TeamID or 0
+        local myCampID = myCharacter.CampID or 0
+        
+        local CharacterClass = import("STExtraPlayerCharacter")
+        local allCharacters = Game:GetActorsByClass(CharacterClass)
+        for i = 0, allCharacters:Num() - 1 do
+            local char = allCharacters:Get(i)
+            if slua.isValid(char) and char.PlayerKey and char.PlayerKey ~= myPlayerKey then
+                local isEnemy = false
+                if (char.CampID or 0) ~= 0 or myCampID ~= 0 then
+                    isEnemy = (char.CampID or 0) ~= myCampID
+                else
+                    isEnemy = (char.TeamID or 0) ~= myTeamID
+                end
+                if isEnemy then
+                    table.insert(enemies, char)
+                end
+            end
+        end
+    end)
+    
+    return enemies
+end
+
+-- SDK METHOD 1: SetRenderCustomDepth + CustomDepthStencilValue
+local function applyCustomDepthStencil(char)
+    local count = 0
+    pcall(function()
+        local av = char:getAvatarComponent2()
+        if not slua.isValid(av) then return end
+        
+        -- Get all mesh components
+        if av.GetAllMeshComponents then
+            local meshList = av:GetAllMeshComponents(false)
+            if meshList and slua.isValid(meshList) then
+                for i = 0, meshList:Num() - 1 do
+                    local mesh = meshList:Get(i)
+                    if slua.isValid(mesh) then
+                        pcall(function()
+                            -- Enable custom depth rendering for outline
+                            if mesh.SetRenderCustomDepth then
+                                mesh:SetRenderCustomDepth(true)
+                            end
+                            if mesh.SetCustomDepthStencilValue then
+                                mesh:SetCustomDepthStencilValue(255) -- Maximum stencil value
+                            end
+                            count = count + 1
+                        end)
+                    end
+                end
+            end
+        end
+        
+        -- Also try main Mesh
+        if char.Mesh and slua.isValid(char.Mesh) then
+            pcall(function()
+                if char.Mesh.SetRenderCustomDepth then
+                    char.Mesh:SetRenderCustomDepth(true)
+                end
+                if char.Mesh.SetCustomDepthStencilValue then
+                    char.Mesh:SetCustomDepthStencilValue(255)
+                end
+                count = count + 1
+            end)
+        end
+    end)
+    return count
+end
+
+-- SDK METHOD 2: DrawOutlineEffect (from AvatarCharacterEffect)
+local function applyDrawOutlineEffect(char)
+    local success = false
+    pcall(function()
+        local av = char:getAvatarComponent2()
+        if slua.isValid(av) and av.DrawOutlineEffect then
+            -- Enable outline for all slots (-1 = all)
+            av:DrawOutlineEffect(true, -1)
+            success = true
+        end
+    end)
+    return success
+end
+
+-- SDK METHOD 3: Invincible Color (YELLOW)
+local function applyInvincibleColor(char)
+    local success = false
+    pcall(function()
+        local av = char:getAvatarComponent2()
+        if slua.isValid(av) then
+            -- BRIGHT YELLOW glow - maximum intensity
+            av:SetVectorParameterValueOnMaterials("invinciblecolor", FVector(150, 150, 10))
+            av:SetScalarParameterValueOnMaterials("Speed", 0)
+            av:OnIsInvincibleChange(true)
+            success = true
+        end
+    end)
+    return success
+end
+
+-- SDK METHOD 4: SkillUtils.ShowActorOutline
+local function applySkillOutline(char)
+    local success = false
+    pcall(function()
+        local SkillUtils = require("GameLua.GameCore.Module.Skill.SkillUtils")
+        if SkillUtils and SkillUtils.ShowActorOutline then
+            -- YELLOW outline with maximum thickness
+            SkillUtils.ShowActorOutline(char, true, FLinearColor(1, 1, 0, 1), 15.0, true)
+            success = true
+        end
+    end)
+    return success
+end
+
+-- SDK METHOD 5: Apply on all mesh materials
+local function applyOnMeshMaterials(char)
+    local count = 0
+    pcall(function()
+        local av = char:getAvatarComponent2()
+        if not slua.isValid(av) then return end
+        
+        if av.GetAllMeshComponents then
+            local meshList = av:GetAllMeshComponents(false)
+            if meshList and slua.isValid(meshList) then
+                for i = 0, meshList:Num() - 1 do
+                    local mesh = meshList:Get(i)
+                    if slua.isValid(mesh) then
+                        pcall(function()
+                            if mesh.SetVectorParameterValueOnMaterials then
+                                mesh:SetVectorParameterValueOnMaterials("invinciblecolor", FVector(150, 150, 10))
+                                count = count + 1
+                            end
+                        end)
+                    end
+                end
+            end
+        end
+    end)
+    return count
+end
+
+-- Apply all glow effects to a character
+local function applyAllGlowEffects(char)
+    if not slua.isValid(char) then return 0 end
+    
+    local methods = 0
+    local playerKey = char.PlayerKey
+    if not playerKey then return 0 end
+    
+    local count = State.glowApplyCount[playerKey] or 0
+    
+    -- Apply invincible color (always)
+    if applyInvincibleColor(char) then
+        methods = methods + 1
+    end
+    
+    -- Apply on mesh materials (always)
+    local meshCount = applyOnMeshMaterials(char)
+    if meshCount > 0 then
+        methods = methods + 1
+    end
+    
+    -- Apply outline first 5 times only
+    if count < 5 then
+        if applySkillOutline(char) then
+            methods = methods + 1
+        end
+        
+        if applyDrawOutlineEffect(char) then
+            methods = methods + 1
+        end
+        
+        -- Apply custom depth stencil
+        local depthCount = applyCustomDepthStencil(char)
+        if depthCount > 0 then
+            methods = methods + 1
+        end
+        
+        State.glowApplyCount[playerKey] = count + 1
+    end
+    
+    return methods
+end
+
+-- Update enemy glow system
+local function updateEnemyGlow()
+    if not State.glowEnabled then return end
+    
+    -- Apply every GLOW_TICK_INTERVAL ticks (~0.1 seconds)
+    if State.tickCount % CONFIG.GLOW_TICK_INTERVAL == 0 then
+        local enemies = getEnemyCharacters()
+        local coloredCount = 0
+        
+        for _, char in ipairs(enemies) do
+            local methods = applyAllGlowEffects(char)
+            if methods > 0 then
+                coloredCount = coloredCount + 1
+            end
+        end
+        
+        -- Log every GLOW_LOG_INTERVAL ticks
+        if State.tickCount % CONFIG.GLOW_LOG_INTERVAL == 0 and coloredCount > 0 then
+            log("[GLOW] Active on " .. coloredCount .. " enemies")
+        end
+    end
+end
+
+-- ========== CROSSHAIR SHRINK SYSTEM ==========
+
+-- Get current weapon
+local function getCurrentWeapon()
+    local myChar = getMyChar()
+    if not slua.isValid(myChar) then return nil end
+    
+    local weapon = nil
+    
+    pcall(function()
+        if myChar.GetCurrentWeapon then
+            weapon = myChar:GetCurrentWeapon()
+        end
+    end)
+    
+    if weapon and slua.isValid(weapon) then
+        return weapon
+    end
+    
+    pcall(function()
+        if myChar.GetCurrentShootWeapon then
+            weapon = myChar:GetCurrentShootWeapon()
+        end
+    end)
+    
+    return weapon
+end
+
+-- Apply GameDeviationFactor to shrink crosshair
+local function shrinkCrosshair(weapon)
+    if not weapon or not slua.isValid(weapon) then return false end
+    
+    local modified = false
+    
+    -- Method 1: ShootWeaponEntityComponent
+    pcall(function()
+        local swc = weapon.ShootWeaponComponent
+        if swc and slua.isValid(swc) then
+            local entity = swc.ShootWeaponEntityComponent
+            if entity and slua.isValid(entity) then
+                if entity.GameDeviationFactor ~= nil then
+                    entity.GameDeviationFactor = CONFIG.DEVIATION_FACTOR
+                    modified = true
+                end
+                if entity.AccessoriesDevFactor ~= nil then
+                    entity.AccessoriesDevFactor = CONFIG.DEVIATION_FACTOR
+                    modified = true
+                end
+            end
+        end
+    end)
+    
+    -- Method 2: ShootWeaponEntity (direct)
+    pcall(function()
+        local entity = weapon.ShootWeaponEntity
+        if entity and slua.isValid(entity) then
+            if entity.GameDeviationFactor ~= nil then
+                entity.GameDeviationFactor = CONFIG.DEVIATION_FACTOR
+                modified = true
+            end
+        end
+    end)
+    
+    return modified
+end
+
+-- Update crosshair shrink
+local function updateCrosshairShrink()
+    if not CONFIG.CROSSHAIR_SHRINK_ENABLED then return end
+    
+    local weapon = getCurrentWeapon()
+    if not weapon or not slua.isValid(weapon) then return end
+    
+    local weaponId = tostring(weapon)
+    
+    -- Only apply once per weapon
+    if weaponId ~= State.lastWeaponId then
+        if shrinkCrosshair(weapon) then
+            log("[CROSSHAIR] Shrunk to " .. (CONFIG.DEVIATION_FACTOR * 100) .. "%")
+            State.lastWeaponId = weaponId
+        end
+    end
+end
+
+-- ========== ESP SYSTEM ==========
+
+-- ESP Font Hook for enlarged names
+local function applyESPFontHook()
+    if State.espFontHooked then return end
+    pcall(function()
+        local HPBarUI = require("GameLua.Mod.BaseMod.Client.HPBar.HPBarUI")
+        if HPBarUI then
+            local original_SetName = HPBarUI.SetName
+            HPBarUI.SetName = function(self, BindActor)
+                pcall(function()
+                    original_SetName(self, BindActor)
+                    if slua.isValid(self.TextBlock_HPName) then
+                        self.TextBlock_HPName:SetRenderScale(FVector2D(CONFIG.ESP_FONT_SCALE, CONFIG.ESP_FONT_SCALE))
+                    end
+                end)
+            end
+            State.espFontHooked = true
+            log("[ESP] Font Hook Applied: " .. CONFIG.ESP_FONT_SCALE .. "x")
+        end
+    end)
+end
+
+-- ESP Engine Patch for max capacity
+local function applyESPEnginePatch()
+    if State.espPatched then return end
+    pcall(function()
+        local ScreenMarkConfig = require("GameLua.Mod.BaseMod.Client.Config.ScreenMarkConfig")
+        if ScreenMarkConfig then
+            -- Patch Main ID (1006)
+            if ScreenMarkConfig[CONFIG.ESP_MAIN_ID] then
+                ScreenMarkConfig[CONFIG.ESP_MAIN_ID].MaxWidgetNum = 300
+                ScreenMarkConfig[CONFIG.ESP_MAIN_ID].bBindBlocked = true
+                ScreenMarkConfig[CONFIG.ESP_MAIN_ID].MaxShowDistance = 900000
+            end
+            -- Patch Global Limits
+            if ScreenMarkConfig.OtherConfig then
+                ScreenMarkConfig.OtherConfig.MaxWidgetNum = 400
+                ScreenMarkConfig.OtherConfig.MaxPreloadNum = 150
+            end
+            State.espPatched = true
+            log("[ESP] Engine Patch Applied (300+)")
+        end
+    end)
+end
+
+-- Refresh ESP actor pool
+local function refreshESPPool()
+    local pc = getPC()
+    if not slua.isValid(pc) then return end
+    local myPawn = pc:K2_GetPawn()
+    if not slua.isValid(myPawn) then return end
+
+    local CharClass = import("STExtraCharacter")
+    local all = Game:GetActorsByClass(CharClass)
+    if not all then return end
+
+    local newPool = {}
+    for i = 0, all:Num() - 1 do
+        local char = all:Get(i)
+        if slua.isValid(char) and char ~= myPawn then
+            local sameTeam = false
+            pcall(function() sameTeam = char:IsSameTeam(myPawn) end)
+            if not sameTeam then
+                local alive = true
+                pcall(function() if char.Health then alive = char.Health > 0 end end)
+                if alive then table.insert(newPool, char) end
+            end
+        end
+    end
+    State.espActorPool = newPool
+end
+
+-- Sync ESP batch with 360 radar warning
+local function syncESPBatch()
+    if not InGameMarkTools then return end
+    if #State.espActorPool == 0 then return end
+    
+    local pc = getPC()
+    if not slua.isValid(pc) or not slua.isValid(pc.PlayerCameraManager) then return end
+    
+    local camLoc = pc.PlayerCameraManager:GetCameraLocation()
+    local rangeSq = (CONFIG.ESP_RANGE * 100) ^ 2
+
+    for i = 1, CONFIG.ESP_BATCH_SIZE do
+        if State.espPoolIndex > #State.espActorPool then State.espPoolIndex = 1 end
+        local char = State.espActorPool[State.espPoolIndex]
+        State.espPoolIndex = State.espPoolIndex + 1
+
+        if slua.isValid(char) then
+            local cid = tostring(char)
+            local loc = char:K2_GetActorLocation()
+            local dSq = (loc.X-camLoc.X)^2 + (loc.Y-camLoc.Y)^2 + (loc.Z-camLoc.Z)^2
+
+            if dSq < rangeSq then
+                if not State.espActiveMarks[cid] then
+                    -- Create Native Mark (ESP only)
+                    local mid = InGameMarkTools.ClientAddMapMark(CONFIG.ESP_MAIN_ID, FVector(0,0,0), 0, "", 4, char)
+                    if mid then
+                        State.espActiveMarks[cid] = { main = mid, actor = char }
+                    end
+                end
+
+                local data = State.espActiveMarks[cid]
+                if data then
+                    -- Clean name injection (no distance)
+                    pcall(function()
+                        local name = char.GetPlayerNameSafety and char:GetPlayerNameSafety() or "Enemy"
+                        if name == "" or name == nil then name = "Enemy" end
+                        
+                        if char.MonsterName ~= name then
+                            char.MonsterName = name
+                            char.CustomMonsterName = name
+                            InGameMarkTools.UpdateMapMarkCustomState(data.main, 1)
+                        end
+                    end)
+                end
+            end
+        end
+    end
+end
+
+-- Cleanup dead/invalid ESP marks
+local function cleanupESP()
+    if not InGameMarkTools then return end
+    
+    for id, data in pairs(State.espActiveMarks) do
+        if not slua.isValid(data.actor) or data.actor.Health <= 0 then
+            pcall(function() InGameMarkTools.HideMapMark(data.main) end)
+            State.espActiveMarks[id] = nil
+        end
+    end
+end
+
+-- Update ESP system
+local function updateESP()
+    if not State.espEnabled then return end
+    if not InGameMarkTools then return end
+    
+    local now = os.clock()
+    
+    -- Apply patches once
+    applyESPFontHook()
+    applyESPEnginePatch()
+    
+    -- Refresh pool periodically
+    if now - State.espLastScan > CONFIG.ESP_SCAN_INTERVAL then
+        State.espLastScan = now
+        refreshESPPool()
+    end
+    
+    -- Sync batch every tick
+    syncESPBatch()
+    
+    -- Cleanup every 3 seconds
+    if math.floor(now) % 3 == 0 then
+        cleanupESP()
+    end
+end
+
+-- Reset on lobby entry
+local function onLobbyEntry()
+    log("Lobby - Systems Reset")
+    State.glowApplyCount = {}
+    State.glowEnabled = true
+    -- Reset ESP
+    State.espActiveMarks = {}
+    State.espActorPool = {}
+    State.espPoolIndex = 1
+end
+
+local function onTick(deltaTime)
+    State.tickCount = State.tickCount + 1
+    State.cachedPC = nil
+    
+    local inMatch = isInMatch()
+    
+    if inMatch and not State.inMatch then
+        State.inMatch = true
+        log("Match Started")
+        -- Execute commands ONCE when match starts
+        executeMatchCommands()
+    end
+    
+    if not inMatch and State.inMatch then
+        State.inMatch = false
+        -- Reset for next match
+        State.commandsExecuted = false
+        State.glowApplyCount = {}  -- Reset glow counts
+    end
+    
+    if not State.inMatch then return end
+    
+    if State.tickCount % 30 == 0 then
+        updateESPPool()
+    end
+    
+    updateWallHack()
+    updateFOV()
+    updateEnemyGlow()
+    updateESP()
+    
+    if State.tickCount % 60 == 0 then
+        updateCrosshairShrink()
+    end
+    
+    -- ========== AIMBOT ==========
+    if not CONFIG.AIMBOT_ENABLED then return end
+    if not isFiring() then return end
+    if isADS() then return end
+    if State.tickCount % CONFIG.TICK_INTERVAL ~= 0 then return end
+    
+    local camLoc, camRot = getCameraInfo()
+    if not camLoc or not camRot then return end
+    
+    local currentRot = getControlRotation()
+    if not currentRot then return end
+    
+    local target, targetLoc = findBestTarget(camLoc, camRot)
+    
+    if target and targetLoc then
+        applyAim(camLoc, currentRot, targetLoc)
+    end
+end
+
+log("═══════════════════════════════")
+log("HAMZA HACK Complete System V2")
+log("WallHack + FOV + Commands")
+log("Enemy Glow + ESP + Crosshair Shrink")
+log("Aimbot: " .. (CONFIG.AIMBOT_ENABLED and "ON" or "OFF"))
+log("Crosshair: " .. (CONFIG.DEVIATION_FACTOR * 100) .. "%")
+log("═══════════════════════════════")
+
+patchFOVConfig()
+hookFOVFixSettingData()
+hookFOVSettingBasic()
+
+pcall(function()
+    local hud = require("game_frontend_hud")
+    hud.SetSluaTickListener(onTick)
+    hud.SetPostSwitchLobbyEntryListener(onLobbyEntry)
+    log("All Systems Active!")
+end)
+
+return "HAMZA_HACK_COMPLETE_V2"
